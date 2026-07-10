@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: seed-hit-browser
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run seed_hit_browser_app.py --server.address 0.0.0.0 --server.port $PORT

@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+.env
+.DS_Store
+refs/
+outputs/*
+!outputs/guestlist_seed_hits.hg38_transcript_tss2500.longest_seed12_20.csv.gz
+!outputs/guide_seed_de.hg38_transcript_tss2500.seed12_20.tsv.gz
+outputs/guide_seed_de.hg38_transcript_tss2500.seed12_20.tsv
