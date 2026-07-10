@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parent
 HITS_PATH = ROOT / "outputs" / "guestlist_seed_hits.hg38_transcript_tss2500.longest_seed12_20.csv.gz"
 DE_GZ_PATH = ROOT / "outputs" / "guide_seed_de.hg38_transcript_tss2500.seed12_20.tsv.gz"
 DE_TSV_PATH = ROOT / "outputs" / "guide_seed_de.hg38_transcript_tss2500.seed12_20.tsv"
+CHUNKSIZE = 100_000
+MAX_QUERY_ROWS = 250_000
 
 
 def target_gene_from_guide(guide_id: str) -> str:
@@ -28,9 +30,53 @@ def ucsc_url(chrom: str, start: int, end: int) -> str:
     return f"https://genome.ucsc.edu/cgi-bin/hgTracks?db=hg38&position={chrom}:{start}-{end}"
 
 
-@st.cache_data(show_spinner="Loading seed hit table...")
-def load_hits(path: str) -> pd.DataFrame:
-    df = pd.read_csv(path)
+HIT_USECOLS = [
+    "guide_ID",
+    "guide_sequence",
+    "seed_length",
+    "seed_sequence",
+    "chr",
+    "protospacer_start",
+    "protospacer_end",
+    "strand",
+    "pam",
+    "pam_start",
+    "pam_end",
+    "protospacer",
+    "promoter_gene",
+    "tss_distance",
+]
+
+HIT_DTYPES = {
+    "guide_ID": "string",
+    "guide_sequence": "string",
+    "seed_sequence": "string",
+    "chr": "string",
+    "strand": "string",
+    "pam": "string",
+    "protospacer": "string",
+    "promoter_gene": "string",
+}
+
+DE_USECOLS = [
+    "guide_ID",
+    "gene",
+    "avg_log2FC",
+    "p_val",
+    "p_val_adj",
+    "guide_cells",
+    "nt_cells",
+    "de_status",
+]
+
+DE_DTYPES = {
+    "guide_ID": "string",
+    "gene": "string",
+    "de_status": "string",
+}
+
+
+def finalize_hits(df: pd.DataFrame) -> pd.DataFrame:
     numeric_cols = [
         "seed_length",
         "protospacer_start",
@@ -56,19 +102,62 @@ def load_hits(path: str) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(show_spinner="Loading DE table...")
-def load_de(path: str) -> pd.DataFrame:
-    usecols = [
-        "guide_ID",
-        "gene",
-        "avg_log2FC",
-        "p_val",
-        "p_val_adj",
-        "guide_cells",
-        "nt_cells",
-        "de_status",
-    ]
-    df = pd.read_csv(path, sep="\t", usecols=usecols)
+def filter_hit_chunk(df: pd.DataFrame, mode: str, query: str, min_seed: int) -> pd.DataFrame:
+    df["seed_length"] = pd.to_numeric(df["seed_length"], errors="coerce")
+    df = df[df["seed_length"] >= min_seed]
+    if df.empty:
+        return df
+
+    q = query.strip()
+    if not q:
+        return df.iloc[0:0]
+
+    guide_id = df["guide_ID"].astype("string")
+    guide_sequence = df["guide_sequence"].astype("string")
+    promoter_gene = df["promoter_gene"].astype("string")
+
+    if mode == "Target Gene":
+        target_gene = guide_id.map(target_gene_from_guide)
+        return df[target_gene.str.upper() == q.upper()]
+    if mode == "Guide ID":
+        return df[guide_id.str.upper() == q.upper()]
+    if mode == "Guide Sequence":
+        seq = re.sub(r"[^ACGTacgt]", "", q).upper()
+        return df[guide_sequence.str.upper() == seq]
+    if mode == "Hit/Promoter Gene":
+        return df[promoter_gene.str.upper() == q.upper()]
+    if mode == "Any Contains":
+        q_upper = q.upper()
+        target_gene = guide_id.map(target_gene_from_guide)
+        mask = (
+            target_gene.str.upper().str.contains(q_upper, regex=False, na=False)
+            | guide_id.str.upper().str.contains(q_upper, regex=False, na=False)
+            | guide_sequence.str.upper().str.contains(q_upper, regex=False, na=False)
+            | promoter_gene.str.upper().str.contains(q_upper, regex=False, na=False)
+        )
+        return df[mask]
+    raise ValueError(f"Unknown search mode: {mode}")
+
+
+@st.cache_data(show_spinner="Searching seed hits...")
+def query_hits(path: str, mode: str, query: str, min_seed: int) -> pd.DataFrame:
+    parts = []
+    total_rows = 0
+    for chunk in pd.read_csv(path, usecols=HIT_USECOLS, dtype=HIT_DTYPES, chunksize=CHUNKSIZE):
+        filtered = filter_hit_chunk(chunk, mode, query, min_seed)
+        if filtered.empty:
+            continue
+        parts.append(filtered)
+        total_rows += len(filtered)
+        if total_rows >= MAX_QUERY_ROWS:
+            break
+
+    if not parts:
+        return pd.DataFrame(columns=HIT_USECOLS + ["target_gene", "locus", "ucsc_url"])
+    return finalize_hits(pd.concat(parts, ignore_index=True).head(MAX_QUERY_ROWS))
+
+
+def format_de(df: pd.DataFrame) -> pd.DataFrame:
     df = df.rename(
         columns={
             "gene": "promoter_gene",
@@ -86,36 +175,39 @@ def load_de(path: str) -> pd.DataFrame:
     return df.drop_duplicates(["guide_ID", "promoter_gene"], keep="first").drop(columns=["status_rank"])
 
 
+@st.cache_data(show_spinner="Loading matching DE rows...")
+def query_de(path: str, guide_ids: tuple[str, ...], promoter_genes: tuple[str, ...]) -> pd.DataFrame:
+    if not guide_ids or not promoter_genes:
+        return pd.DataFrame()
+
+    guide_set = set(guide_ids)
+    gene_set = set(promoter_genes)
+    parts = []
+    for chunk in pd.read_csv(
+        path,
+        sep="\t",
+        usecols=DE_USECOLS,
+        dtype=DE_DTYPES,
+        chunksize=CHUNKSIZE,
+    ):
+        filtered = chunk[chunk["guide_ID"].isin(guide_set) & chunk["gene"].isin(gene_set)]
+        if not filtered.empty:
+            parts.append(filtered)
+
+    if not parts:
+        return pd.DataFrame()
+    return format_de(pd.concat(parts, ignore_index=True))
+
+
 def add_de(results: pd.DataFrame, de: Optional[pd.DataFrame]) -> pd.DataFrame:
-    if de is None or de.empty or results.empty:
+    if results.empty:
         return results
+    if de is None or de.empty:
+        out = results.copy()
+        for col in ["de_log2fc", "de_p_val", "de_p_adj", "guide_cells", "nt_cells", "de_status"]:
+            out[col] = pd.NA
+        return out
     return results.merge(de, on=["guide_ID", "promoter_gene"], how="left")
-
-
-def filter_hits(df: pd.DataFrame, mode: str, query: str) -> pd.DataFrame:
-    q = query.strip()
-    if not q:
-        return df.iloc[0:0]
-
-    if mode == "Target Gene":
-        return df[df["target_gene"].str.upper() == q.upper()]
-    if mode == "Guide ID":
-        return df[df["guide_ID"].str.upper() == q.upper()]
-    if mode == "Guide Sequence":
-        seq = re.sub(r"[^ACGTacgt]", "", q).upper()
-        return df[df["guide_sequence"].str.upper() == seq]
-    if mode == "Hit/Promoter Gene":
-        return df[df["promoter_gene"].str.upper() == q.upper()]
-    if mode == "Any Contains":
-        q_upper = q.upper()
-        mask = (
-            df["target_gene"].str.upper().str.contains(q_upper, regex=False)
-            | df["guide_ID"].str.upper().str.contains(q_upper, regex=False)
-            | df["guide_sequence"].str.upper().str.contains(q_upper, regex=False)
-            | df["promoter_gene"].str.upper().str.contains(q_upper, regex=False)
-        )
-        return df[mask]
-    raise ValueError(f"Unknown search mode: {mode}")
 
 
 def render_metric_row(results: pd.DataFrame) -> None:
@@ -139,10 +231,8 @@ def main() -> None:
         st.error(f"Missing seed hit table: {HITS_PATH}")
         return
 
-    hits = load_hits(str(HITS_PATH))
     de_path = DE_GZ_PATH if DE_GZ_PATH.exists() else DE_TSV_PATH
     de_available = de_path.exists()
-    de = load_de(str(de_path)) if de_available else None
 
     with st.sidebar:
         st.subheader("Search")
@@ -161,10 +251,19 @@ def main() -> None:
         descending = st.checkbox("Descending", value=True)
         if not de_available:
             st.caption("DE table not found yet; seed-hit columns only.")
+        st.caption(f"Query results are capped at {MAX_QUERY_ROWS:,} rows to keep the web app responsive.")
 
-    results = filter_hits(hits, mode, query)
-    results = results[results["seed_length"] >= min_seed]
+    if not query.strip():
+        st.info("Enter a gene, guide ID, or guide sequence to view seed hits.")
+        return
+
+    results = query_hits(str(HITS_PATH), mode, query, int(min_seed))
     if include_de:
+        de = query_de(
+            str(de_path),
+            tuple(sorted(results["guide_ID"].dropna().astype(str).unique())),
+            tuple(sorted(results["promoter_gene"].dropna().astype(str).unique())),
+        )
         results = add_de(results, de)
 
     if results.empty:
